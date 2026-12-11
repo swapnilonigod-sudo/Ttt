@@ -1,1 +1,197 @@
+name: Build Forge AI Studio APK
 
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: forge-android-\( {{ github.workflow }}- \){{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    name: Lint · Test · Assemble Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Locate Android project root
+        id: locate_project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f settings.gradle.kts || -f settings.gradle ]]; then
+            PROJECT_DIR="."
+          else
+            ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' -print -quit || true)"
+            if [[ -z "${ZIP_FILE}" ]]; then
+              echo "::error::No settings.gradle(.kts) and no project ZIP found."
+              exit 1
+            fi
+            mkdir -p extracted_project
+            unzip -q "${ZIP_FILE}" -d extracted_project
+            SETTINGS_FILE="$(find extracted_project -maxdepth 6 -type f \
+              \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit || true)"
+            if [[ -z "${SETTINGS_FILE}" ]]; then
+              echo "::error::ZIP does not contain settings.gradle(.kts)."
+              exit 1
+            fi
+            PROJECT_DIR="\( (dirname " \){SETTINGS_FILE}")"
+          fi
+          echo "project_dir=\( {PROJECT_DIR}" >> " \){GITHUB_OUTPUT}"
+          echo "Using Android project directory: ${PROJECT_DIR}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK, NDK and CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="\( {ANDROID_HOME:- \){ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=\( {SDK_ROOT}" >> " \){GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=\( {SDK_ROOT}" >> " \){GITHUB_ENV}"
+
+          SDKMANAGER="\( (find " \){SDK_ROOT}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "${SDKMANAGER}" ]]; then
+            echo "::error::sdkmanager not found under ${SDK_ROOT}/cmdline-tools"
+            exit 1
+          fi
+          echo "\( (dirname " \){SDKMANAGER}")" >> "${GITHUB_PATH}"
+          echo "\( {SDK_ROOT}/platform-tools" >> " \){GITHUB_PATH}"
+
+          set +o pipefail
+          yes | "\( {SDKMANAGER}" --sdk_root=" \){SDK_ROOT}" --licenses >/dev/null
+          SDK_LICENSE_STATUS=${PIPESTATUS[1]}
+          set -o pipefail
+          if [[ "${SDK_LICENSE_STATUS}" -ne 0 ]]; then
+            exit "${SDK_LICENSE_STATUS}"
+          fi
+
+          # Match app/build.gradle.kts: compileSdk 36.1, ndkVersion 27.2.12479018, AGP 9.1.1
+          "\( {SDKMANAGER}" --sdk_root=" \){SDK_ROOT}" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-36.1" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.3.1"
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Ensure Gradle Wrapper
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f gradle/wrapper/gradle-wrapper.jar ]]; then
+            echo "Wrapper JAR missing — generating for Gradle 9.3.1"
+            gradle wrapper --gradle-version 9.3.1 --distribution-type bin
+          fi
+          chmod +x gradlew
+          test -f gradle/wrapper/gradle-wrapper.properties
+          test -f gradle/wrapper/gradle-wrapper.jar
+          ./gradlew --version
+
+      - name: Validate required project files
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f settings.gradle.kts -o -f settings.gradle
+          test -f app/build.gradle.kts -o -f app/build.gradle
+          test -f app/src/main/cpp/CMakeLists.txt
+          test -f debug.keystore
+          test -f app/google-services.json
+          keytool -list -keystore debug.keystore \
+            -storepass android -alias androiddebugkey >/dev/null
+
+      - name: Fetch pinned llama.cpp (native runtime)
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="app/src/main/cpp/llama.cpp"
+          if [[ ! -f "${LLAMA_DIR}/CMakeLists.txt" ]]; then
+            rm -rf "${LLAMA_DIR}"
+            git clone --depth 1 --branch b13032 \
+              https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}"
+          fi
+          test -f "${LLAMA_DIR}/CMakeLists.txt"
+          test -f "${LLAMA_DIR}/include/llama.h"
+
+      # Critical path: no continue-on-error. Any failure fails the job.
+
+      - name: Android Lint (debug)
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: ./gradlew :app:lintDebug --no-daemon --stacktrace
+
+      - name: Unit tests (debug)
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Assemble debug APK
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK artifact
+        id: verify_apk
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_FILE="app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "${APK_FILE}" ]]; then
+            echo "::error::Expected APK missing at ${APK_FILE}"
+            find app/build/outputs -maxdepth 6 -type f -name '*.apk' -print 2>/dev/null || true
+            exit 1
+          fi
+          echo "apk_path=\( {APK_FILE}" >> " \){GITHUB_OUTPUT}"
+          ls -lh "${APK_FILE}"
+          sha256sum "${APK_FILE}"
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-ai-studio-debug-apk
+          path: \( {{ steps.locate_project.outputs.project_dir }}/ \){{ steps.verify_apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-ai-studio-unit-test-reports
+          path: ${{ steps.locate_project.outputs.project_dir }}/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-ai-studio-lint-reports
+          path: ${{ steps.locate_project.outputs.project_dir }}/app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
+          retention-days: 7
